@@ -2937,6 +2937,11 @@ function connectWs(){
   }catch(e){wsFails=99;startPoll();return;}
   wsObj=s;s.binaryType="arraybuffer";
   s.onopen=()=>{wsFails=0;};
+  // CF edge kills the WS at exactly 60s of client-side silence (measured
+  // 2026-11-29: every browser preview WS died at 60.0s -> reconnect churn,
+  // frozen frames). Keep it alive: client sends a masked ping every 25s;
+  // the server's read_loop already answers pings with pongs.
+  s._ka=setInterval(()=>{try{if(s.readyState===1){const m=new Uint8Array([0x89,0x00,0,0,0,0]);s.send(m);}}catch(e){}},25000);
   s.onmessage=e=>{if(e.data&&e.data.byteLength>0)showFrame(new Blob([e.data],{type:"image/jpeg"}));};
   s.onclose=()=>{
     if(gen!==wsGen||!previewOn)return;
@@ -3039,7 +3044,13 @@ class WSPreview:
                 break
         self.h.end_headers()
         try:
-            self.sock.settimeout(60)
+            # 60s recv timeout here WAS the preview churn: browsers (and CF's
+            # proxy, which does not relay WS pings to origin) send no client
+            # frames, so read_loop's recv timed out at exactly 60.0s and every
+            # preview WS died/cycled every minute. No timeout; the serve loop
+            # pings every 20s below (browser auto-pongs, keeping CF happy),
+            # and read_loop still exits on close frames / socket errors.
+            self.sock.settimeout(None)
         except Exception:
             pass
         return True
@@ -3112,9 +3123,19 @@ class WSPreview:
         log("preview-ws: client connected (w=%d fps=%d)" % (self.w, self.fps))
         interval = 1.0 / self.fps
         since_scene = 99
+        last_ping = time.time()
         try:
             while not self.stop.is_set():
                 t0 = time.time()
+                if time.time() - last_ping > 20:
+                    # Server ping every 20s: the browser auto-pongs, which
+                    # keeps read_loop's recv awake (no more 60s timeout churn)
+                    # and keeps Cloudflare's WS idle timer satisfied.
+                    last_ping = time.time()
+                    try:
+                        self.send_frame(0x9, b"ka")
+                    except Exception:
+                        break
                 if since_scene >= 15:
                     since_scene = 0
                     try:
