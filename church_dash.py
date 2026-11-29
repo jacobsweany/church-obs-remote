@@ -597,7 +597,11 @@ class ObsClient:
                     (secret + challenge).encode()).digest()).decode()
                 self._send_msg(json.dumps({"op": 1, "d": {
                     "authentication": authstr, "clientName": "church-dash",
-                    "rpcVersion": rpcv}}))
+                    "rpcVersion": rpcv,
+                    # All categories PLUS the high-volume bits (1<<16..19);
+                    # OBS's default excludes high-volume and the audio meters
+                    # (InputVolumeMeters, 20/s) live there.
+                    "eventSubscriptions": (1 << 31) - 1}}))
                 ack = json.loads(self._recv_msg())
                 if ack.get("op") != 2:
                     raise RuntimeError("obs identify rejected: %s" % json.dumps(ack)[:300])
@@ -607,7 +611,8 @@ class ObsClient:
                 self.challenge = first.get("challenge")
                 self._send_msg(json.dumps({"auth": {"challenge": self.challenge,
                                                     "password": self._hmac(self.challenge)},
-                                           "clientName": "church-dash", "rpcVersion": 1}))
+                                           "clientName": "church-dash", "rpcVersion": 1,
+                                           "eventSubscriptions": (1 << 31) - 1}))
                 st = json.loads(self._recv_msg())
                 if st.get("status") != "connected":
                     raise RuntimeError("obs identify failed: " + json.dumps(st)[:200])
@@ -725,6 +730,62 @@ OBS = None
 if CFG.get("obs"):
     _o = CFG["obs"]
     OBS = ObsClient(_o["host"], int(_o.get("port", 4455)), _o["pass"], bool(_o.get("ssl", False)))
+
+# ------------------------------------------------ audio meters (preview hdr) --
+# obs-websocket 5.x pushes an InputVolumeMeters high-volume event every 50ms
+# (needs eventSubscriptions incl. the high-volume bits on identify — OBS's
+# default subscription excludes them). The ObsClient socket normally swallows
+# events (rpc() skips op 4/5); mixer_volumes() reads one fresh event on demand
+# for the tiny meters in the Preview card header. Verified live payload:
+#   {"eventData": {"inputs": [{"inputName", "inputUuid",
+#     "inputLevelsMul": [[momentaneous, peakSamp, peakdB?], ...per channel]}]}}
+_VOL = {}
+_VOL_T = [0.0]
+
+
+def mixer_volumes():
+    """Latest OBS mixer levels -> [{'name':..,'v':0..1}] ; [] on failure."""
+    if not (OBS and OBS.connected):
+        return []
+    if getattr(OBS, "proto", None) != 57:
+        # InputVolumeMeters sniffing only works on the 5.7 op/d envelope; the
+        # legacy 5.0.x flow has no equivalent push — don't block the RPC lock.
+        return []
+    try:
+        with OBS.lock:
+            OBS.sock.settimeout(1.0)
+            ev = None
+            for _ in range(40):  # events flow ~20/s; first hit is usually immediate
+                d = json.loads(OBS._recv_msg())
+                dd = d.get("d") or {}
+                if d.get("op") == 5 and dd.get("eventType") == "InputVolumeMeters":
+                    ev = dd.get("eventData") or {}
+                    break
+            OBS.sock.settimeout(None)
+    except Exception:
+        try:
+            OBS.sock.settimeout(None)
+        except Exception:
+            pass
+        return list(_VOL.values())  # last-known while OBS is quiet
+    if not ev:
+        return list(_VOL.values())
+    out = []
+    for inp in ev.get("inputs", []):
+        chans = inp.get("inputLevelsMul") or []
+        if not chans:
+            continue  # source has monitoring disabled — nothing to show
+        # channel entry = [momentaneous, peakSample, peakDb-mul]; use the
+        # momentaneous value, max across channels, clamp to 0..1.
+        v = max((c[0] if c and c[0] is not None else 0.0) for c in chans)
+        out.append({"name": inp.get("inputName") or "?",
+                    "v": round(max(0.0, min(1.0, float(v))), 3)})
+    _VOL_T[0] = time.time()
+    _VOL.clear()
+    for o in out:
+        _VOL[o["name"]] = o
+    return out
+
 
 # ----------------------------------------------------------------- camera ---
 class CameraClient:
@@ -2265,6 +2326,12 @@ label.lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var
 .pad .btn.sp2,.zoomcol .btn.sp2{background:#2b4a6b;border-color:var(--acc);box-shadow:0 0 8px rgba(79,140,255,.35)}
 .pad .btn.sp3,.zoomcol .btn.sp3{background:var(--acc);border-color:var(--acc);color:#fff;box-shadow:0 0 14px rgba(79,140,255,.55)}
 .stream{width:100%;border-radius:10px;border:1px solid var(--line);background:#000;margin-top:4px;min-height:90px}
+.volwrap{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-left:auto;margin-right:4px}
+.meter{display:flex;align-items:center;gap:3px}
+.meter i{font-style:normal;font-size:9px;color:var(--mut,#888);max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meter b{display:inline-block;width:34px;height:5px;border-radius:3px;background:rgba(128,128,128,.25);overflow:hidden}
+.meter b u{display:block;height:100%;width:0;background:linear-gradient(90deg,#2ecc71,#f1c40f);transition:width .12s}
+.meter.clip b u{background:#e74c3c}
 .mut{color:var(--mut);font-size:13px}
 .result{font-size:14px;margin-top:10px;white-space:pre-wrap;color:var(--mut)}
 .result b{color:var(--fg)}
@@ -2318,6 +2385,7 @@ body.ro .wrap > *:not(#roWrap):not(#gate):not(#netBanner){display:none!important
   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:7px">
     <div class="ctitle" style="margin-bottom:0">Preview</div>
     <span style="display:flex;align-items:center;gap:8px">
+      <span class="volwrap hidden" id="volWrap" aria-hidden="true"></span>
       <button class="btn" id="vcamBtn" style="display:inline-block;width:auto;margin-top:0;padding:5px 10px;font-size:12.5px;border-radius:9px">📷 Virtual cam</button>
       <span class="mut" id="fpsBadge" style="font-size:11px"></span>
     </span>
@@ -2783,6 +2851,7 @@ function refresh(){
       cC.className="dot "+(s.camera.reachable?"on":"off");
       cZ.className="dot "+(s.zoom.running?"on":"off");
     }
+    window._obsUp=!!s.obs.connected;
     const sn=document.getElementById("scopeName");
     sn.textContent=s.profile_name?s.profile_name:(s.is_admin?"(admin)":"");
     const sl=document.getElementById("statusLine");
@@ -2959,6 +3028,36 @@ function startPreview(){
 document.addEventListener("visibilitychange",()=>{if(document.hidden)stopPreview();else startPreview();});
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){["attModal","credModal"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});}});
 setInterval(()=>{const b=document.getElementById("fpsBadge");if(b)b.textContent=previewOn?fpsN+" fps":"";fpsN=0;},1000);
+
+// --- tiny live audio meters in the Preview header (ride the 5s refresh's
+// obs.connected state; poll only while the tab is visible and OBS is up) ---
+let volT=null, volBusy=false;
+async function volTick(){
+  if(volBusy||document.hidden)return;
+  volBusy=true;
+  try{
+    const d=await api("/api/obs/volumes");
+    const w=document.getElementById("volWrap");
+    const vs=(d.volumes||[]).slice(0,4);
+    if(w&&vs.length){
+      if(w.childElementCount!==vs.length||w.dataset.names!==vs.map(v=>v.name).join("|")){
+        w.dataset.names=vs.map(v=>v.name).join("|");
+        // OBS source names are page-local text: esc() escapes every char that
+        // could open a tag/attribute, so the template below is XSS-safe.
+        w.innerHTML=vs.map(v=>'<span class="meter"><i>'+esc(v.name)+'</i><b><u></u></b></span>').join("");
+      }
+      w.classList.remove("hidden");
+      vs.forEach((v,i)=>{const m=w.children[i];if(!m)return;
+        // v is OBS's momentaneous linear level (0..1); linear fill reads well
+        // at speech levels, red at >=95% (OBS clips at 1.0 / 0 dBFS).
+        const pct=Math.max(0,Math.min(100,Math.round((v.v||0)*100)));
+        const u=m.querySelector("u");if(u)u.style.width=pct+"%";
+        m.className="meter"+((v.v||0)>=0.95?" clip":"");});
+    }else if(w)w.classList.add("hidden");
+  }catch(e){const w=document.getElementById("volWrap");if(w)w.classList.add("hidden");}
+  finally{volBusy=false;}
+}
+setInterval(()=>{if(window._obsUp)volTick();},400);
 
 if(!T()){gate(true);}else{gate(false);refresh();}
 setInterval(refresh,5000);
@@ -3429,6 +3528,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(503, {"error": "no stream endpoint found"})
                 return
             self.proxy_stream()
+            return
+        if path == "/api/obs/volumes":
+            if not (OBS and OBS.connected):
+                self._json(503, {"error": "OBS not connected"})
+                return
+            self._json(200, {"volumes": mixer_volumes()})
             return
         if path == "/api/obs/preview":
             if not (OBS and OBS.connected):
