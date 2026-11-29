@@ -873,7 +873,7 @@ CAM = CameraClient(CFG["camera"]) if CFG.get("camera") else None
 # Pure-Python FFT, 2048-sample frames @48k (~12 frames/s) = negligible CPU.
 # If bin/ffmpeg is missing the tap simply stays off and the UI falls back to
 # the broadband OBS meter (BlackHole 2ch input level).
-_FB = {"l": 0.0, "m": 0.0, "h": 0.0, "rms": 0.0, "t": 0.0}
+_FB = {"l": 0.0, "m": 0.0, "h": 0.0, "rms": 0.0, "t": 0.0, "zsince": 0.0}
 _FB_LOCK = threading.Lock()
 
 _FFT_N = 2048
@@ -996,7 +996,8 @@ class AudioTap(threading.Thread):
         with _FB_LOCK:
             fresh = bool(_FB["t"]) and now - _FB["t"] < 2.0
             out = {"l": _fb_lvl(l), "m": _fb_lvl(m), "h": _fb_lvl(h),
-                   "rms": _fb_lvl(rms), "t": now}
+                   "rms": _fb_lvl(rms), "t": now,
+                   "zsince": (_FB["zsince"] or now) if rms < 1e-5 else 0.0}
             if fresh:  # peak-ish attack/release between updates
                 for k in ("l", "m", "h", "rms"):
                     out[k] = max(out[k], _FB[k] * 0.86)
@@ -1006,6 +1007,12 @@ class AudioTap(threading.Thread):
 def _fb_fresh():
     with _FB_LOCK:
         if not _FB["t"] or time.time() - _FB["t"] > 2.5:
+            return None
+        # BlackHole hands data to ONE capture client (verified 2026-11-29:
+        # ffmpeg AND an AudioQueue reader got pure zeros while OBS's own
+        # BlackHole 2ch meter showed live speech). >8s of all-zero = tap is
+        # deaf, not the room silent -> let the UI fall back to OBS meters.
+        if _FB["zsince"] and time.time() - _FB["zsince"] > 8.0:
             return None
         return {"l": round(_FB["l"], 3), "m": round(_FB["m"], 3),
                 "h": round(_FB["h"], 3), "rms": round(_FB["rms"], 3)}
