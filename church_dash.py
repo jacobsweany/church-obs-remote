@@ -2508,10 +2508,13 @@ label.lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var
 .volwrap{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-left:auto;margin-right:4px}
 .vmset{display:inline-flex;gap:3px;align-items:center}
 .vmeter{display:inline-flex;flex-direction:column-reverse;gap:1.5px;width:10px}
+.vmeter.wide{width:16px}
 .vmeter u{display:block;height:3.5px;border-radius:1px;background:rgba(128,128,128,.22)}
 .vmeter u.on{background:#2ecc71}
 .vmeter u.b3.on{background:#f1c40f}
 .vmeter u.b4.on{background:#e74c3c}
+.vmeter.wide u.b4.on{background:#e67e22}
+.vmeter.wide u.b5.on{background:#e74c3c}
 .mut{color:var(--mut);font-size:13px}
 .result{font-size:14px;margin-top:10px;white-space:pre-wrap;color:var(--mut)}
 .result b{color:var(--fg)}
@@ -3221,24 +3224,35 @@ let volBusy=false;
 function setMeters(all,f){
   const w=document.getElementById("volWrap");
   const lvv=v=>(v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v)+1)):0;
-  let bars=null;
-  if(f&&f.l!=null){bars=[f.l,f.m,f.h];}          // real FFT bands (low/mid/high)
-  else{                                          // tap offline: synthesize from
+  let mode=null,bars=null;
+  if(f&&f.l!=null){mode="fft";bars=[f.l,f.m,f.h];}   // real FFT bands (low/mid/high)
+  else{                     // tap offline: single wide meter, 5 bars, broadband
     const bh=(all||[]).filter(v=>/^blackhole 2ch$/i.test(v.name))[0];
-    if(bh){const lv=lvv(bh.v);bars=[lv,lv,lv];}  // BlackHole broadband level
+    if(bh){mode="wide";bars=[lvv(bh.v)];}
   }
   if(bars){
-    if(!w.childElementCount){
-      const one='<span class="vmeter"><u class="b1"></u><u class="b2"></u><u class="b3"></u><u class="b4"></u></span>';
-      w.innerHTML='<span class="vmset">'+one+one+one+'</span>'; // static string, no interpolation
+    const one='<span class="vmeter"><u class="b1"></u><u class="b2"></u><u class="b3"></u><u class="b4"></u></span>';
+    if(w.dataset.mode!==mode){        // rebuild only when the mode changes
+      w.dataset.mode=mode;
+      if(mode==="fft"){
+        w.innerHTML='<span class="vmset">'+one+one+one+'</span>'; // static strings
+      }else{
+        w.innerHTML='<span class="vmeter wide"><u class="b1"></u><u class="b2"></u>'
+          +'<u class="b3"></u><u class="b4"></u><u class="b5"></u></span>';
+      }
     }
     w.classList.remove("hidden");
-    const set=w.children[0]; if(!set)return;
-    const th=[0.05,0.35,0.65,0.9];
-    for(let b=0;b<3;b++){
-      const m=set.children[b]; if(!m)continue;
-      const lv=bars[b]||0, segs=m.children;
-      for(let i=0;i<4;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
+    const th=(mode==="fft")?[0.05,0.35,0.65,0.9]:[0.05,0.3,0.55,0.8,0.95];
+    if(mode==="fft"){
+      const set=w.children[0]; if(!set)return;
+      for(let b=0;b<3;b++){
+        const m=set.children[b]; if(!m)continue;
+        const lv=bars[b]||0, segs=m.children;
+        for(let i=0;i<4;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
+      }
+    }else{
+      const lv=bars[0]||0, segs=w.children[0].children;
+      for(let i=0;i<5;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
     }
   }else if(w)w.classList.add("hidden");
 }
