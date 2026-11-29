@@ -2332,10 +2332,11 @@ label.lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var
 .pad .btn.sp3,.zoomcol .btn.sp3{background:var(--acc);border-color:var(--acc);color:#fff;box-shadow:0 0 14px rgba(79,140,255,.55)}
 .stream{width:100%;border-radius:10px;border:1px solid var(--line);background:#000;margin-top:4px;min-height:90px}
 .volwrap{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-left:auto;margin-right:4px}
-.meter{display:flex;align-items:center}
-.meter b{display:inline-block;width:46px;height:5px;border-radius:3px;background:rgba(128,128,128,.25);overflow:hidden}
-.meter b u{display:block;height:100%;width:0;background:linear-gradient(90deg,#2ecc71,#f1c40f);transition:width .12s}
-.meter.clip b u{background:#e74c3c}
+.vmeter{display:inline-flex;flex-direction:column-reverse;gap:1.5px;width:18px}
+.vmeter u{display:block;height:3.5px;border-radius:1px;background:rgba(128,128,128,.22)}
+.vmeter u.on{background:#2ecc71}
+.vmeter u.b3.on{background:#f1c40f}
+.vmeter u.b4.on{background:#e74c3c}
 .mut{color:var(--mut);font-size:13px}
 .result{font-size:14px;margin-top:10px;white-space:pre-wrap;color:var(--mut)}
 .result b{color:var(--fg)}
@@ -3048,17 +3049,17 @@ function setMeters(all){
   const vs=(all||[]).filter(v=>/^cam xr1$/i.test(v.name)).slice(0,1);
   if(w&&vs.length){
     if(!w.childElementCount){
-      w.innerHTML='<span class="meter"><b><u></u></b></span>'; // static string, no interpolation
+      w.innerHTML='<span class="vmeter"><u class="b1"></u><u class="b2"></u><u class="b3"></u><u class="b4"></u></span>'; // static string, no interpolation
     }
     w.classList.remove("hidden");
-    const v=vs[0], m=w.children[0]; if(!m)return;
+    const v=vs[0], segs=w.children[0].children;
     // v is OBS's current linear multiplier (0..1). Log-transform it like
-    // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — a linear
-    // fill hides speech levels (~0.05-0.2) as invisible slivers. "clip"
-    // at transformed >=0.9 (~-6 dBFS), same hot-zone rule as Blade.
+    // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — linear makes
+    // speech (~0.05-0.2) invisible. Bands light bottom-up on that scale;
+    // top band = hot zone (>=0.9 transformed, ~-6 dBFS, Blade's rule).
     const lv=(v.v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v.v)+1)):0;
-    const u=m.querySelector("u");if(u)u.style.width=Math.round(lv*100)+"%";
-    m.className="meter"+(lv>=0.9?" clip":"");
+    const th=[0.05,0.35,0.65,0.9];
+    for(let i=0;i<4;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
   }else if(w)w.classList.add("hidden");
 }
 async function volTick(){
