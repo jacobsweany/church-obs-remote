@@ -945,6 +945,10 @@ class AudioTap(threading.Thread):
         exe = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "bin", "ffmpeg")
         dev = CFG.get("fft_device", "BlackHole 2ch")
+        if not dev:  # "" in config.json = tap deliberately disabled (BlackHole
+            log("audio-tap: fft_device empty — spectrum bars off, "
+                "UI uses OBS broadband meters")
+            return   # never default to 2ch: that steals Zoom's mic feed
         import array as _array
         # ffmpeg is a detached child: it SURVIVES our SIGHUP re-exec, and a
         # stale one keeps BlackHole open so the new tap gets no samples
