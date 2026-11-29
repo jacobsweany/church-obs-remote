@@ -2329,9 +2329,8 @@ label.lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var
 .pad .btn.sp3,.zoomcol .btn.sp3{background:var(--acc);border-color:var(--acc);color:#fff;box-shadow:0 0 14px rgba(79,140,255,.55)}
 .stream{width:100%;border-radius:10px;border:1px solid var(--line);background:#000;margin-top:4px;min-height:90px}
 .volwrap{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-left:auto;margin-right:4px}
-.meter{display:flex;align-items:center;gap:3px}
-.meter i{font-style:normal;font-size:9px;color:var(--mut,#888);max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.meter b{display:inline-block;width:34px;height:5px;border-radius:3px;background:rgba(128,128,128,.25);overflow:hidden}
+.meter{display:flex;align-items:center}
+.meter b{display:inline-block;width:46px;height:5px;border-radius:3px;background:rgba(128,128,128,.25);overflow:hidden}
 .meter b u{display:block;height:100%;width:0;background:linear-gradient(90deg,#2ecc71,#f1c40f);transition:width .12s}
 .meter.clip b u{background:#e74c3c}
 .mut{color:var(--mut);font-size:13px}
@@ -3040,13 +3039,14 @@ async function volTick(){
   try{
     const d=await api("/api/obs/volumes");
     const w=document.getElementById("volWrap");
-    const vs=(d.volumes||[]).slice(0,4);
+    // Single meter for the one live mic (Cam XR1); no label — the bar IS
+    // the mic, and the header is tight. Filter in the client so the
+    // endpoint stays generic (and OBS renames are a one-line edit here).
+    const vs=(d.volumes||[]).filter(v=>/^cam xr1$/i.test(v.name)).slice(0,1);
     if(w&&vs.length){
       if(w.childElementCount!==vs.length||w.dataset.names!==vs.map(v=>v.name).join("|")){
         w.dataset.names=vs.map(v=>v.name).join("|");
-        // OBS source names are page-local text: esc() escapes every char that
-        // could open a tag/attribute, so the template below is XSS-safe.
-        w.innerHTML=vs.map(v=>'<span class="meter"><i>'+esc(v.name)+'</i><b><u></u></b></span>').join("");
+        w.innerHTML='<span class="meter"><b><u></u></b></span>'; // static string, no interpolation
       }
       w.classList.remove("hidden");
       vs.forEach((v,i)=>{const m=w.children[i];if(!m)return;
