@@ -14,6 +14,8 @@ Security model:
   - Zoom password is stored ONLY in the macOS Keychain (security CLI), never
     in config or on disk.
 """
+import atexit
+import math
 import shutil
 import base64
 import hashlib
@@ -863,6 +865,166 @@ class CameraClient:
             return False, str(e)[:120]
 
 CAM = CameraClient(CFG["camera"]) if CFG.get("camera") else None
+
+# --------------------------------------- spectrum tap: BlackHole FFT bars --
+# BlackHole 2ch is the device that FEEDS ZOOM'S MIC — tapping it with the
+# static ffmpeg binary in bin/ gives real samples; obs-websocket only ever
+# provides broadband levels (no spectrum), so low/mid/high must be computed.
+# Pure-Python FFT, 2048-sample frames @48k (~12 frames/s) = negligible CPU.
+# If bin/ffmpeg is missing the tap simply stays off and the UI falls back to
+# the broadband OBS meter (BlackHole 2ch input level).
+_FB = {"l": 0.0, "m": 0.0, "h": 0.0, "rms": 0.0, "t": 0.0}
+_FB_LOCK = threading.Lock()
+
+_FFT_N = 2048
+_FFT_SR = 48000.0
+_HANN = [0.5 - 0.5 * math.cos(2.0 * math.pi * i / (_FFT_N - 1))
+         for i in range(_FFT_N)]
+# band edges in FFT bins (bin width = 48000/2048 = 23.44 Hz)
+_BANDS = ((int(60 * _FFT_N / _FFT_SR), int(250 * _FFT_N / _FFT_SR)),
+          (int(250 * _FFT_N / _FFT_SR), int(2000 * _FFT_N / _FFT_SR)),
+          (int(2000 * _FFT_N / _FFT_SR), int(8000 * _FFT_N / _FFT_SR)))
+
+
+def _fft_mags(frame):
+    """|FFT| of Hann-windowed s16 frame (iterative radix-2, real input)."""
+    n = _FFT_N
+    re = [frame[i] * _HANN[i] / 32767.0 for i in range(n)]
+    im = [0.0] * n
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            re[i], re[j] = re[j], re[i]
+            im[i], im[j] = im[j], im[i]
+    ln = 2
+    while ln <= n:
+        half = ln >> 1
+        step = 2.0 * math.pi / ln
+        for g in range(0, n, ln):
+            for k in range(half):
+                ang = -step * k
+                wr, wi = math.cos(ang), math.sin(ang)
+                a = g + k
+                b = a + half
+                tr = re[b] * wr - im[b] * wi
+                ti = re[b] * wi + im[b] * wr
+                re[b] = re[a] - tr
+                im[b] = im[a] - ti
+                re[a] += tr
+                im[a] += ti
+        ln <<= 1
+    return [(re[k] * re[k] + im[k] * im[k]) for k in range(n // 2 + 1)]
+
+
+def _band_rms(powers):
+    out = []
+    for lo, hi in _BANDS:
+        s = sum(powers[lo:hi])
+        out.append(math.sqrt(2.0 * s) / _FFT_N)
+    return out
+
+
+def _fb_lvl(x):
+    # Blade-style log meter law: 1.0 = full, 0.001 = empty
+    if x <= 1e-4:
+        return 0.0
+    return max(0.0, min(1.0, 0.33 * math.log10(x) + 1))
+
+
+class AudioTap(threading.Thread):
+    def __init__(self):
+        threading.Thread.__init__(self, daemon=True)
+        self.stop = threading.Event()
+
+    def run(self):
+        exe = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "bin", "ffmpeg")
+        dev = CFG.get("fft_device", "BlackHole 2ch")
+        import array as _array
+        # ffmpeg is a detached child: it SURVIVES our SIGHUP re-exec, and a
+        # stale one keeps BlackHole open so the new tap gets no samples
+        # (verified 2026-11-29: second ffmpeg idles with no stream output).
+        # Reap any previous generation's tap before starting ours.
+        try:
+            # ffmpeg ignores plain SIGTERM while blocked in a CoreAudio
+            # capture thread (verified 2026-11-29: pkill rc=0, process alive)
+            subprocess.call(["pkill", "-9", "-f", exe])
+            time.sleep(0.5)
+        except Exception:
+            pass
+        while not self.stop.is_set():
+            p = None
+            try:
+                if not os.path.exists(exe):
+                    log("audio-tap: no bin/ffmpeg — spectrum bars off")
+                    return
+                p = subprocess.Popen(
+                    [exe, "-hide_banner", "-loglevel", "error",
+                     "-f", "avfoundation", "-i", ":" + dev,
+                     "-ac", "1", "-ar", str(int(_FFT_SR)), "-f", "s16le", "-"],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=open(os.path.join(os.path.dirname(
+                        os.path.abspath(__file__)), "ffmpeg_tap.log"), "ab"))
+                self.proc = p
+                log("audio-tap: ffmpeg capturing %s" % dev)
+                while not self.stop.is_set():
+                    frame = p.stdout.read(_FFT_N * 2)
+                    if not frame or len(frame) < _FFT_N * 2:
+                        break
+                    a = _array.array("h")
+                    a.frombytes(frame)
+                    self._levels(a)
+            except Exception as e:
+                log("audio-tap: %s" % str(e)[:140])
+            finally:
+                if p:
+                    try:
+                        p.kill()
+                    except Exception:
+                        pass
+            time.sleep(2)
+
+    def _levels(self, a):
+        l, m, h = _band_rms(_fft_mags(a))
+        rms = math.sqrt(sum(x * x for x in a) / len(a)) / 32767.0
+        now = time.time()
+        with _FB_LOCK:
+            fresh = bool(_FB["t"]) and now - _FB["t"] < 2.0
+            out = {"l": _fb_lvl(l), "m": _fb_lvl(m), "h": _fb_lvl(h),
+                   "rms": _fb_lvl(rms), "t": now}
+            if fresh:  # peak-ish attack/release between updates
+                for k in ("l", "m", "h", "rms"):
+                    out[k] = max(out[k], _FB[k] * 0.86)
+            _FB.update(out)
+
+
+def _fb_fresh():
+    with _FB_LOCK:
+        if not _FB["t"] or time.time() - _FB["t"] > 2.5:
+            return None
+        return {"l": round(_FB["l"], 3), "m": round(_FB["m"], 3),
+                "h": round(_FB["h"], 3), "rms": round(_FB["rms"], 3)}
+
+
+TAP = AudioTap()
+TAP.proc = None
+
+
+def _stop_tap():
+    try:
+        TAP.stop.set()
+        if TAP.proc:
+            TAP.proc.kill()
+    except Exception:
+        pass
+
+
+atexit.register(_stop_tap)
 STREAM_TARGET = None  # (host, port, uri) once probed
 
 def probe_stream():
@@ -2333,7 +2495,8 @@ label.lbl{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var
 .pad .btn.sp3,.zoomcol .btn.sp3{background:var(--acc);border-color:var(--acc);color:#fff;box-shadow:0 0 14px rgba(79,140,255,.55)}
 .stream{width:100%;border-radius:10px;border:1px solid var(--line);background:#000;margin-top:4px;min-height:90px}
 .volwrap{display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-left:auto;margin-right:4px}
-.vmeter{display:inline-flex;flex-direction:column-reverse;gap:1.5px;width:18px}
+.vmset{display:inline-flex;gap:3px;align-items:center}
+.vmeter{display:inline-flex;flex-direction:column-reverse;gap:1.5px;width:10px}
 .vmeter u{display:block;height:3.5px;border-radius:1px;background:rgba(128,128,128,.22)}
 .vmeter u.on{background:#2ecc71}
 .vmeter u.b3.on{background:#f1c40f}
@@ -3018,7 +3181,7 @@ function connectWs(){
   // the server's read_loop already answers pings with pongs.
   s._ka=setInterval(()=>{try{if(s.readyState===1){const m=new Uint8Array([0x89,0x00,0,0,0,0]);s.send(m);}}catch(e){}},25000);
   s.onmessage=e=>{
-    if(typeof e.data==="string"){try{setMeters(JSON.parse(e.data).v);}catch(_){} return;}
+    if(typeof e.data==="string"){try{const o=JSON.parse(e.data);setMeters(o.v,o.f);}catch(_){} return;}
     if(e.data&&e.data.byteLength>0)showFrame(new Blob([e.data],{type:"image/jpeg"}));
   };
   s.onclose=()=>{
@@ -3038,29 +3201,34 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden)stopPreview
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){["attModal","credModal"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});}});
 setInterval(()=>{const b=document.getElementById("fpsBadge");if(b)b.textContent=previewOn?fpsN+" fps":"";fpsN=0;},1000);
 
-// --- tiny live audio meter in the Preview header: Cam XR1 only, no label.
+// --- live 3-bar low/mid/high spectrum in the Preview header (BlackHole 2ch
+// FFT tap; synthesized fallback from the BlackHole broadband OBS meter).
 // Driven by JSON text frames pushed on the preview WS (5Hz). When the WS is
 // up we skip HTTP polls entirely — each poll is a full CF-tunnel round-trip
 // (0.25-1.3s) and reads as lag. The 400ms poll is fallback-mode only. ---
 let volBusy=false;
-function setMeters(all){
+function setMeters(all,f){
   const w=document.getElementById("volWrap");
-  // Filter in the client so the endpoint/frames stay generic (an OBS rename
-  // is a one-line edit here).
-  const vs=(all||[]).filter(v=>/^cam xr1$/i.test(v.name)).slice(0,1);
-  if(w&&vs.length){
+  const lvv=v=>(v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v)+1)):0;
+  let bars=null;
+  if(f&&f.l!=null){bars=[f.l,f.m,f.h];}          // real FFT bands (low/mid/high)
+  else{                                          // tap offline: synthesize from
+    const bh=(all||[]).filter(v=>/^blackhole 2ch$/i.test(v.name))[0];
+    if(bh){const lv=lvv(bh.v);bars=[lv,lv,lv];}  // BlackHole broadband level
+  }
+  if(bars){
     if(!w.childElementCount){
-      w.innerHTML='<span class="vmeter"><u class="b1"></u><u class="b2"></u><u class="b3"></u><u class="b4"></u></span>'; // static string, no interpolation
+      const one='<span class="vmeter"><u class="b1"></u><u class="b2"></u><u class="b3"></u><u class="b4"></u></span>';
+      w.innerHTML='<span class="vmset">'+one+one+one+'</span>'; // static string, no interpolation
     }
     w.classList.remove("hidden");
-    const v=vs[0], segs=w.children[0].children;
-    // v is OBS's current linear multiplier (0..1). Log-transform it like
-    // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — linear makes
-    // speech (~0.05-0.2) invisible. Bands light bottom-up on that scale;
-    // top band = hot zone (>=0.9 transformed, ~-6 dBFS, Blade's rule).
-    const lv=(v.v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v.v)+1)):0;
+    const set=w.children[0]; if(!set)return;
     const th=[0.05,0.35,0.65,0.9];
-    for(let i=0;i<4;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
+    for(let b=0;b<3;b++){
+      const m=set.children[b]; if(!m)continue;
+      const lv=bars[b]||0, segs=m.children;
+      for(let i=0;i<4;i++){if(segs[i])segs[i].className="b"+(i+1)+(lv>=th[i]?" on":"");}
+    }
   }else if(w)w.classList.add("hidden");
 }
 async function volTick(){
@@ -3068,7 +3236,7 @@ async function volTick(){
   // 5Hz). pollTimer set = HTTP-poll fallback mode.
   if(volBusy||document.hidden||(previewOn&&!pollTimer))return;
   volBusy=true;
-  try{ setMeters((await api("/api/obs/volumes")).volumes); }
+  try{ const d=await api("/api/obs/volumes"); setMeters(d.volumes,d.f); }
   catch(e){const w=document.getElementById("volWrap");if(w)w.classList.add("hidden");}
   finally{volBusy=false;}
 }
@@ -3259,7 +3427,7 @@ class WSPreview:
                     self._last_vol = time.time()
                     try:
                         self.send_frame(0x1, json.dumps(
-                            {"v": mixer_volumes()},
+                            {"v": mixer_volumes(), "f": _fb_fresh()},
                             separators=(",", ":")).encode())
                     except Exception:
                         pass
@@ -3561,7 +3729,7 @@ class Handler(BaseHTTPRequestHandler):
             if not (OBS and OBS.connected):
                 self._json(503, {"error": "OBS not connected"})
                 return
-            self._json(200, {"volumes": mixer_volumes()})
+            self._json(200, {"volumes": mixer_volumes(), "f": _fb_fresh()})
             return
         if path == "/api/obs/preview":
             if not (OBS and OBS.connected):
@@ -4028,6 +4196,7 @@ def main():
     _install_reloader()
     log("starting church-dash on 127.0.0.1:%s" % PORT)
     threading.Thread(target=scheduler_loop, daemon=True).start()
+    TAP.start()
     httpd = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     httpd.daemon_threads = True
     def _he(request, client_address):
