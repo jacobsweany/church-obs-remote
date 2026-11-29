@@ -738,7 +738,7 @@ if CFG.get("obs"):
 # events (rpc() skips op 4/5); mixer_volumes() reads one fresh event on demand
 # for the tiny meters in the Preview card header. Verified live payload:
 #   {"eventData": {"inputs": [{"inputName", "inputUuid",
-#     "inputLevelsMul": [[momentaneous, peakSamp, peakdB?], ...per channel]}]}}
+#     "inputLevelsMul": [[average, current, potential], ...per channel]}]}}
 _VOL = {}
 _VOL_T = [0.0]
 
@@ -775,9 +775,11 @@ def mixer_volumes():
         chans = inp.get("inputLevelsMul") or []
         if not chans:
             continue  # source has monitoring disabled — nothing to show
-        # channel entry = [momentaneous, peakSample, peakDb-mul]; use the
-        # momentaneous value, max across channels, clamp to 0..1.
-        v = max((c[0] if c and c[0] is not None else 0.0) for c in chans)
+        # channel entry = [average, current, potential] multipliers (mapping
+        # confirmed from OBS Blade's InputLevel parser); use CURRENT, max
+        # across channels, clamp to 0..1.
+        v = max((c[1] if len(c) > 1 and c[1] is not None else
+                 (c[0] if c and c[0] is not None else 0.0)) for c in chans)
         out.append({"name": inp.get("inputName") or "?",
                     "v": round(max(0.0, min(1.0, float(v))), 3)})
     _VOL_T[0] = time.time()
@@ -3048,11 +3050,14 @@ async function volTick(){
       }
       w.classList.remove("hidden");
       vs.forEach((v,i)=>{const m=w.children[i];if(!m)return;
-        // v is OBS's momentaneous linear level (0..1); linear fill reads well
-        // at speech levels, red at >=95% (OBS clips at 1.0 / 0 dBFS).
-        const pct=Math.max(0,Math.min(100,Math.round((v.v||0)*100)));
+        // v is OBS's current linear multiplier (0..1). Log-transform it like
+        // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — a linear
+        // fill hides speech levels (~0.05-0.2) as invisible slivers. "clip"
+        // at transformed >=0.9 (~-6 dBFS), same hot-zone rule as Blade.
+        const lv=(v.v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v.v)+1)):0;
+        const pct=Math.round(lv*100);
         const u=m.querySelector("u");if(u)u.style.width=pct+"%";
-        m.className="meter"+((v.v||0)>=0.95?" clip":"");});
+        m.className="meter"+(lv>=0.9?" clip":"");});
     }else if(w)w.classList.add("hidden");
   }catch(e){const w=document.getElementById("volWrap");if(w)w.classList.add("hidden");}
   finally{volBusy=false;}
