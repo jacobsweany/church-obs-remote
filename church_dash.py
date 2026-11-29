@@ -598,10 +598,13 @@ class ObsClient:
                 self._send_msg(json.dumps({"op": 1, "d": {
                     "authentication": authstr, "clientName": "church-dash",
                     "rpcVersion": rpcv,
-                    # All categories PLUS the high-volume bits (1<<16..19);
-                    # OBS's default excludes high-volume and the audio meters
-                    # (InputVolumeMeters, 20/s) live there.
-                    "eventSubscriptions": (1 << 31) - 1}}))
+                    # Inputs category + the high-volume InputVolumeMeters
+                    # bit only (OBS's default excludes high-volume). Keep
+                    # this MINIMAL: events interleave into rpc()'s response
+                    # wait, and an event flood is exactly what starved the
+                    # screenshot responses ("obs GetSourceScreenshot: {}"
+                    # bursts: skip loop hit its message cap, not a timeout).
+                    "eventSubscriptions": (1 << 3) | (1 << 16)}}))
                 ack = json.loads(self._recv_msg())
                 if ack.get("op") != 2:
                     raise RuntimeError("obs identify rejected: %s" % json.dumps(ack)[:300])
@@ -612,7 +615,7 @@ class ObsClient:
                 self._send_msg(json.dumps({"auth": {"challenge": self.challenge,
                                                     "password": self._hmac(self.challenge)},
                                            "clientName": "church-dash", "rpcVersion": 1,
-                                           "eventSubscriptions": (1 << 31) - 1}))
+                                           "eventSubscriptions": (1 << 3) | (1 << 16)}))
                 st = json.loads(self._recv_msg())
                 if st.get("status") != "connected":
                     raise RuntimeError("obs identify failed: " + json.dumps(st)[:200])
@@ -702,9 +705,23 @@ class ObsClient:
                         "requestId": rid, "requestType": name,
                         "requestData": params or {}}}))
                     d = None
-                    for _ in range(100):  # skip pushed events (op 4/5)
+                    # Deadline-based wait, NOT a message cap: meter events
+                    # (20/s) interleave with responses, and a fixed cap used
+                    # to misreport a flooded-but-healthy socket as
+                    # "obs GetSourceScreenshot: {}" while the browser sat
+                    # frozen. Every event seen here also refreshes the
+                    # volume cache — the meter piggybacks on normal rpc
+                    # traffic and never touches the socket itself.
+                    deadline = time.time() + timeout
+                    while True:
+                        left = deadline - time.time()
+                        if left <= 0:
+                            raise RuntimeError(
+                                "obs %s: no response within %ss" % (name, timeout))
+                        self.sock.settimeout(max(0.05, left))
                         d = json.loads(self._recv_msg())
                         if d.get("op") in (4, 5):
+                            _note_volume_event(d.get("d") or {})
                             continue
                         if (d.get("d") or {}).get("requestId") == rid:
                             break
@@ -736,45 +753,21 @@ if CFG.get("obs"):
 # (needs eventSubscriptions incl. the high-volume bits on identify — OBS's
 # default subscription excludes them). The ObsClient socket normally swallows
 # events (rpc() skips op 4/5); mixer_volumes() reads one fresh event on demand
-# for the tiny meters in the Preview card header. Verified live payload:
+# for the tiny meters in the Preview card header. rpc() caches the freshest
+# event (_note_volume_event); the serve loop pushes the cache as JSON text
+# frames at 5Hz. Verified live payload:
 #   {"eventData": {"inputs": [{"inputName", "inputUuid",
 #     "inputLevelsMul": [[average, current, potential], ...per channel]}]}}
 _VOL = {}
 _VOL_T = [0.0]
 
 
-def mixer_volumes():
-    """Latest OBS mixer levels -> [{'name':..,'v':0..1}] ; [] on failure."""
-    if not (OBS and OBS.connected):
-        return []
-    if getattr(OBS, "proto", None) != 57:
-        # InputVolumeMeters sniffing only works on the 5.7 op/d envelope; the
-        # legacy 5.0.x flow has no equivalent push — don't block the RPC lock.
-        return []
-    try:
-        with OBS.lock:
-            # 0.25s cap: InputVolumeMeters arrives every 50ms while
-            # subscribed, so this is normally immediate; the cap bounds the
-            # worst-case OBS.lock hold so preview frames can't stall.
-            OBS.sock.settimeout(0.25)
-            ev = None
-            for _ in range(40):  # events flow ~20/s; first hit is usually immediate
-                d = json.loads(OBS._recv_msg())
-                dd = d.get("d") or {}
-                if d.get("op") == 5 and dd.get("eventType") == "InputVolumeMeters":
-                    ev = dd.get("eventData") or {}
-                    break
-            OBS.sock.settimeout(None)
-    except Exception:
-        try:
-            OBS.sock.settimeout(None)
-        except Exception:
-            pass
-        return list(_VOL.values())  # last-known while OBS is quiet
-    if not ev:
-        return list(_VOL.values())
+def _note_volume_event(dd):
+    """Cache an InputVolumeMeters event; called from rpc()'s event skip."""
+    if dd.get("eventType") != "InputVolumeMeters":
+        return
     out = []
-    for inp in ev.get("inputs", []):
+    for inp in (dd.get("eventData") or {}).get("inputs", []):
         chans = inp.get("inputLevelsMul") or []
         if not chans:
             continue  # source has monitoring disabled — nothing to show
@@ -785,11 +778,19 @@ def mixer_volumes():
                  (c[0] if c and c[0] is not None else 0.0)) for c in chans)
         out.append({"name": inp.get("inputName") or "?",
                     "v": round(max(0.0, min(1.0, float(v))), 3)})
-    _VOL_T[0] = time.time()
-    _VOL.clear()
-    for o in out:
-        _VOL[o["name"]] = o
-    return out
+    if out:
+        _VOL.clear()
+        _VOL_T[0] = time.time()
+        for o in out:
+            _VOL[o["name"]] = o
+
+
+def mixer_volumes():
+    """Most recently cached mixer levels. obs-websocket is single-client and
+    every socket read funnels through rpc(), so the cache refreshes as a side
+    effect of normal traffic (the preview WS runs an rpc every ~40ms). This
+    does NO socket I/O — no OBS.lock contention with preview frames."""
+    return list(_VOL.values())
 
 
 # ----------------------------------------------------------------- camera ---
