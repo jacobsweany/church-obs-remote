@@ -753,7 +753,10 @@ def mixer_volumes():
         return []
     try:
         with OBS.lock:
-            OBS.sock.settimeout(1.0)
+            # 0.25s cap: InputVolumeMeters arrives every 50ms while
+            # subscribed, so this is normally immediate; the cap bounds the
+            # worst-case OBS.lock hold so preview frames can't stall.
+            OBS.sock.settimeout(0.25)
             ev = None
             for _ in range(40):  # events flow ~20/s; first hit is usually immediate
                 d = json.loads(OBS._recv_msg())
@@ -3012,7 +3015,10 @@ function connectWs(){
   // frozen frames). Keep it alive: client sends a masked ping every 25s;
   // the server's read_loop already answers pings with pongs.
   s._ka=setInterval(()=>{try{if(s.readyState===1){const m=new Uint8Array([0x89,0x00,0,0,0,0]);s.send(m);}}catch(e){}},25000);
-  s.onmessage=e=>{if(e.data&&e.data.byteLength>0)showFrame(new Blob([e.data],{type:"image/jpeg"}));};
+  s.onmessage=e=>{
+    if(typeof e.data==="string"){try{setMeters(JSON.parse(e.data).v);}catch(_){} return;}
+    if(e.data&&e.data.byteLength>0)showFrame(new Blob([e.data],{type:"image/jpeg"}));
+  };
   s.onclose=()=>{
     if(gen!==wsGen||!previewOn)return;
     wsFails++;
@@ -3030,36 +3036,38 @@ document.addEventListener("visibilitychange",()=>{if(document.hidden)stopPreview
 document.addEventListener("keydown",e=>{if(e.key==="Escape"){["attModal","credModal"].forEach(id=>{const el=document.getElementById(id);if(el)el.classList.add("hidden");});}});
 setInterval(()=>{const b=document.getElementById("fpsBadge");if(b)b.textContent=previewOn?fpsN+" fps":"";fpsN=0;},1000);
 
-// --- tiny live audio meters in the Preview header (ride the 5s refresh's
-// obs.connected state; poll only while the tab is visible and OBS is up) ---
-let volT=null, volBusy=false;
+// --- tiny live audio meter in the Preview header: Cam XR1 only, no label.
+// Driven by JSON text frames pushed on the preview WS (5Hz). When the WS is
+// up we skip HTTP polls entirely — each poll is a full CF-tunnel round-trip
+// (0.25-1.3s) and reads as lag. The 400ms poll is fallback-mode only. ---
+let volBusy=false;
+function setMeters(all){
+  const w=document.getElementById("volWrap");
+  // Filter in the client so the endpoint/frames stay generic (an OBS rename
+  // is a one-line edit here).
+  const vs=(all||[]).filter(v=>/^cam xr1$/i.test(v.name)).slice(0,1);
+  if(w&&vs.length){
+    if(!w.childElementCount){
+      w.innerHTML='<span class="meter"><b><u></u></b></span>'; // static string, no interpolation
+    }
+    w.classList.remove("hidden");
+    const v=vs[0], m=w.children[0]; if(!m)return;
+    // v is OBS's current linear multiplier (0..1). Log-transform it like
+    // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — a linear
+    // fill hides speech levels (~0.05-0.2) as invisible slivers. "clip"
+    // at transformed >=0.9 (~-6 dBFS), same hot-zone rule as Blade.
+    const lv=(v.v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v.v)+1)):0;
+    const u=m.querySelector("u");if(u)u.style.width=Math.round(lv*100)+"%";
+    m.className="meter"+(lv>=0.9?" clip":"");
+  }else if(w)w.classList.add("hidden");
+}
 async function volTick(){
-  if(volBusy||document.hidden)return;
+  // Poll ONLY when there's no live preview WS to ride (WS pushes volumes at
+  // 5Hz). pollTimer set = HTTP-poll fallback mode.
+  if(volBusy||document.hidden||(previewOn&&!pollTimer))return;
   volBusy=true;
-  try{
-    const d=await api("/api/obs/volumes");
-    const w=document.getElementById("volWrap");
-    // Single meter for the one live mic (Cam XR1); no label — the bar IS
-    // the mic, and the header is tight. Filter in the client so the
-    // endpoint stays generic (and OBS renames are a one-line edit here).
-    const vs=(d.volumes||[]).filter(v=>/^cam xr1$/i.test(v.name)).slice(0,1);
-    if(w&&vs.length){
-      if(w.childElementCount!==vs.length||w.dataset.names!==vs.map(v=>v.name).join("|")){
-        w.dataset.names=vs.map(v=>v.name).join("|");
-        w.innerHTML='<span class="meter"><b><u></u></b></span>'; // static string, no interpolation
-      }
-      w.classList.remove("hidden");
-      vs.forEach((v,i)=>{const m=w.children[i];if(!m)return;
-        // v is OBS's current linear multiplier (0..1). Log-transform it like
-        // OBS Blade: 0.33*log10(v)+1 (1.0 = full, 0.001 = empty) — a linear
-        // fill hides speech levels (~0.05-0.2) as invisible slivers. "clip"
-        // at transformed >=0.9 (~-6 dBFS), same hot-zone rule as Blade.
-        const lv=(v.v>0)?Math.max(0,Math.min(1,0.33*Math.log10(v.v)+1)):0;
-        const pct=Math.round(lv*100);
-        const u=m.querySelector("u");if(u)u.style.width=pct+"%";
-        m.className="meter"+(lv>=0.9?" clip":"");});
-    }else if(w)w.classList.add("hidden");
-  }catch(e){const w=document.getElementById("volWrap");if(w)w.classList.add("hidden");}
+  try{ setMeters((await api("/api/obs/volumes")).volumes); }
+  catch(e){const w=document.getElementById("volWrap");if(w)w.classList.add("hidden");}
   finally{volBusy=false;}
 }
 setInterval(()=>{if(window._obsUp)volTick();},400);
@@ -3228,6 +3236,7 @@ class WSPreview:
         interval = 1.0 / self.fps
         since_scene = 99
         last_ping = time.time()
+        self._last_vol = 0.0
         try:
             while not self.stop.is_set():
                 t0 = time.time()
@@ -3240,6 +3249,18 @@ class WSPreview:
                         self.send_frame(0x9, b"ka")
                     except Exception:
                         break
+                if time.time() - self._last_vol >= 0.2:
+                    # Piggyback the mic level on THIS socket as a JSON text
+                    # frame: HTTP polls cost a full CF-tunnel round-trip
+                    # (0.25-1.3s from a phone) which reads as lag. Pushing at
+                    # 5Hz on the already-open 25fps WS keeps the bar live.
+                    self._last_vol = time.time()
+                    try:
+                        self.send_frame(0x1, json.dumps(
+                            {"v": mixer_volumes()},
+                            separators=(",", ":")).encode())
+                    except Exception:
+                        pass
                 if since_scene >= 15:
                     since_scene = 0
                     try:
